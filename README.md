@@ -33,8 +33,10 @@ Then visit `http://127.0.0.1:8000`.
 
 - Visitors can browse active reports without seeing reporter contact details.
 - Members can register, sign in, report lost/found items, browse possible matches, submit ownership claims, and follow their activity.
+- Report creators can edit or permanently delete their reports. Administrators can edit or delete any report.
 - Matching is rule-based and compares the item name, description, category, location, and date. Suggestions do not prove ownership or automatically return an item.
 - Claim proof is visible only to an administrator. The administrator approves or rejects the claim and records a handover after the item is safely returned.
+- The signed-in header shows personal notifications for possible matches, claim decisions, and handovers. Notifications can be opened or marked read and are scoped to their recipient.
 - Administrators can review reports and possible matches and add categories or locations.
 - Administrators can suspend or restore member accounts and export a privacy-conscious report CSV.
 
@@ -51,4 +53,4 @@ The SQL schema inserts a small starter set of categories and locations. Use **Ad
 
 ### Existing database upgrade
 
-If you already imported an earlier SUBIZA schema, apply `database/migrations/001_add_user_status.sql` once before using the member-management and sign-in features.
+If you already imported an earlier SUBIZA schema, apply `database/migrations/001_add_user_status.sql` once if it has not already been applied, then apply `database/migrations/002_add_notifications.sql` to enable the notification center.

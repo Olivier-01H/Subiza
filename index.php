@@ -174,23 +174,11 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             }
             $imageName = null;
             if (isset($_FILES['image']) && $_FILES['image']['error'] !== UPLOAD_ERR_NO_FILE) {
-                $upload = $_FILES['image'];
-                if ($upload['error'] !== UPLOAD_ERR_OK || $upload['size'] > $config['max_upload_bytes']) {
-                    flash('error', 'The image could not be uploaded. Choose an image smaller than 5 MB.');
+                try {
+                    $imageName = save_report_image($_FILES['image'], $config);
+                } catch (InvalidArgumentException $exception) {
+                    flash('error', $exception->getMessage());
                     redirect('report');
-                }
-                $mime = (new finfo(FILEINFO_MIME_TYPE))->file($upload['tmp_name']);
-                $extensions = ['image/jpeg' => 'jpg', 'image/png' => 'png', 'image/webp' => 'webp'];
-                if (!isset($extensions[$mime])) {
-                    flash('error', 'Use a JPEG, PNG, or WebP image.');
-                    redirect('report');
-                }
-                if (!is_dir($config['upload_dir']) && !mkdir($config['upload_dir'], 0750, true) && !is_dir($config['upload_dir'])) {
-                    throw new RuntimeException('Unable to create the image upload directory.');
-                }
-                $imageName = bin2hex(random_bytes(16)) . '.' . $extensions[$mime];
-                if (!move_uploaded_file($upload['tmp_name'], $config['upload_dir'] . DIRECTORY_SEPARATOR . $imageName)) {
-                    throw new RuntimeException('Unable to save the uploaded image.');
                 }
             }
             $statement = $pdo->prepare(
@@ -205,6 +193,132 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             generate_matches($pdo, $reportId);
             flash('success', 'Your report is live. We will surface possible matches for you to review.');
             redirect('report', ['id' => $reportId]);
+
+        case 'update_report':
+            $user = require_login();
+            $reportId = filter_var($_POST['report_id'] ?? null, FILTER_VALIDATE_INT);
+            $report = $reportId ? fetch_one($pdo, 'SELECT * FROM item_reports WHERE report_id = ?', [$reportId]) : null;
+            if (!$report || ($user['role'] !== 'ADMIN' && (int) $report['user_id'] !== (int) $user['user_id'])) {
+                http_response_code(403);
+                exit('You do not have permission to edit this report.');
+            }
+
+            $name = post_string('item_name', 150);
+            $description = post_string('description', 4000);
+            $categoryId = filter_var($_POST['category_id'] ?? null, FILTER_VALIDATE_INT);
+            $locationId = filter_var($_POST['location_id'] ?? null, FILTER_VALIDATE_INT);
+            $itemDate = (string) ($_POST['item_date'] ?? '');
+            $date = DateTime::createFromFormat('Y-m-d', $itemDate);
+            if ($name === '' || mb_strlen($description) < 10 || !$categoryId || !$locationId
+                || !$date || $date->format('Y-m-d') !== $itemDate || $itemDate > date('Y-m-d')
+                || !fetch_one($pdo, 'SELECT category_id FROM categories WHERE category_id = ?', [$categoryId])
+                || !fetch_one($pdo, 'SELECT location_id FROM locations WHERE location_id = ?', [$locationId])) {
+                flash('error', 'Complete all report fields with a valid category, location, and date.');
+                redirect('edit_report', ['id' => $reportId]);
+            }
+
+            $imageName = $report['image'];
+            if (isset($_FILES['image']) && $_FILES['image']['error'] !== UPLOAD_ERR_NO_FILE) {
+                try {
+                    $imageName = save_report_image($_FILES['image'], $config);
+                } catch (InvalidArgumentException $exception) {
+                    flash('error', $exception->getMessage());
+                    redirect('edit_report', ['id' => $reportId]);
+                }
+            } elseif (isset($_POST['remove_image']) && $_POST['remove_image'] === '1') {
+                $imageName = null;
+            }
+
+            $pdo->beginTransaction();
+            clear_report_matches($pdo, $reportId);
+            $newStatus = $report['status'] === 'MATCHED' ? 'ACTIVE' : $report['status'];
+            $statement = $pdo->prepare(
+                'UPDATE item_reports
+                 SET category_id = ?, location_id = ?, item_name = ?, description = ?,
+                     item_date = ?, image = ?, status = ?
+                 WHERE report_id = ?'
+            );
+            $statement->execute([
+                $categoryId, $locationId, $name, $description, $itemDate, $imageName, $newStatus, $reportId,
+            ]);
+            generate_matches($pdo, $reportId);
+            $pdo->commit();
+
+            if ($report['image'] && $report['image'] !== $imageName) {
+                $oldImage = $config['upload_dir'] . DIRECTORY_SEPARATOR . basename($report['image']);
+                if (is_file($oldImage) && !unlink($oldImage)) {
+                    throw new RuntimeException('The report was updated, but its previous image could not be removed.');
+                }
+            }
+            flash('success', 'Report updated. We refreshed its possible matches.');
+            redirect('report', ['id' => $reportId]);
+
+        case 'delete_report':
+            $user = require_login();
+            $reportId = filter_var($_POST['report_id'] ?? null, FILTER_VALIDATE_INT);
+            $report = $reportId ? fetch_one($pdo, 'SELECT * FROM item_reports WHERE report_id = ?', [$reportId]) : null;
+            if (!$report || ($user['role'] !== 'ADMIN' && (int) $report['user_id'] !== (int) $user['user_id'])) {
+                http_response_code(403);
+                exit('You do not have permission to delete this report.');
+            }
+
+            $pdo->beginTransaction();
+            $peers = clear_report_matches($pdo, $reportId);
+            foreach ($peers as $peer) {
+                if ((int) $peer['user_id'] !== (int) $report['user_id']) {
+                    notify_user(
+                        $pdo,
+                        (int) $peer['user_id'],
+                        'A possible match is no longer available',
+                        'A report that may have matched your item was deleted.',
+                        '?page=matches',
+                        null,
+                        (int) $peer['report_id']
+                    );
+                }
+            }
+            if ($report['report_type'] === 'FOUND') {
+                $claims = fetch_all(
+                    $pdo,
+                    'SELECT claim_id, user_id FROM claims WHERE found_report_id = ?',
+                    [$reportId]
+                );
+                foreach ($claims as $claim) {
+                    notify_user(
+                        $pdo,
+                        (int) $claim['user_id'],
+                        'A found-item report was deleted',
+                        'A report you claimed has been removed, so its claim is no longer available.',
+                        '?page=notifications',
+                        null,
+                        null,
+                        (int) $claim['claim_id']
+                    );
+                }
+                $claimIds = array_map(static fn(array $claim): int => (int) $claim['claim_id'], $claims);
+                if ($claimIds) {
+                    $claimPlaceholders = implode(',', array_fill(0, count($claimIds), '?'));
+                    $pdo->prepare("DELETE FROM handovers WHERE claim_id IN ($claimPlaceholders)")->execute($claimIds);
+                    $pdo->prepare("DELETE FROM claims WHERE claim_id IN ($claimPlaceholders)")->execute($claimIds);
+                }
+            }
+            $pdo->prepare(
+                "UPDATE notifications
+                 SET message = CONCAT(message, ' The associated report was deleted.'),
+                     link = '?page=notifications', related_report_id = NULL
+                 WHERE related_report_id = ?"
+            )->execute([$reportId]);
+            $pdo->prepare('DELETE FROM item_reports WHERE report_id = ?')->execute([$reportId]);
+            $pdo->commit();
+
+            if ($report['image']) {
+                $image = $config['upload_dir'] . DIRECTORY_SEPARATOR . basename($report['image']);
+                if (is_file($image) && !unlink($image)) {
+                    throw new RuntimeException('The report was deleted, but its uploaded image could not be removed.');
+                }
+            }
+            flash('success', 'The item report was deleted.');
+            redirect($user['role'] === 'ADMIN' ? 'admin' : 'dashboard');
 
         case 'close_report':
             $user = require_login();
@@ -256,10 +370,60 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 'INSERT INTO claims (user_id, found_report_id, match_id, proof_description) VALUES (?, ?, ?, ?)'
             );
             $statement->execute([$user['user_id'], $reportId, $match['match_id'] ?? null, $proof]);
+            $claimId = (int) $pdo->lastInsertId();
             $pdo->prepare("UPDATE item_reports SET status = 'CLAIMED' WHERE report_id = ?")->execute([$reportId]);
+            notify_admins(
+                $pdo,
+                'Ownership claim needs review',
+                'A member submitted a claim for "' . $found['item_name'] . '". Review the private ownership proof.',
+                '?page=admin',
+                $reportId,
+                $claimId
+            );
             $pdo->commit();
             flash('success', 'Your claim has been sent privately to the SUBIZA administrator for verification.');
             redirect('dashboard');
+
+        case 'open_notification':
+            $user = require_login();
+            $notificationId = filter_var($_POST['notification_id'] ?? null, FILTER_VALIDATE_INT);
+            $notification = $notificationId ? fetch_one(
+                $pdo,
+                'SELECT link FROM notifications WHERE notification_id = ? AND user_id = ?',
+                [$notificationId, $user['user_id']]
+            ) : null;
+            if (!$notification) {
+                flash('error', 'That notification could not be found.');
+                redirect('notifications');
+            }
+            $pdo->prepare(
+                'UPDATE notifications SET is_read = 1 WHERE notification_id = ? AND user_id = ?'
+            )->execute([$notificationId, $user['user_id']]);
+            $link = $notification['link'];
+            if (!preg_match('/^\?page=(dashboard|matches|admin|browse|notifications)(?:&id=\d+)?$/', $link)) {
+                $link = '?page=notifications';
+            }
+            header('Location: index.php' . $link);
+            exit;
+
+        case 'mark_notifications_read':
+            $user = require_login();
+            $pdo->prepare('UPDATE notifications SET is_read = 1 WHERE user_id = ? AND is_read = 0')
+                ->execute([$user['user_id']]);
+            flash('success', 'All notifications marked as read.');
+            redirect('notifications');
+
+        case 'mark_notification_read':
+            $user = require_login();
+            $notificationId = filter_var($_POST['notification_id'] ?? null, FILTER_VALIDATE_INT);
+            if (!$notificationId) {
+                flash('error', 'Choose a notification to mark as read.');
+                redirect('notifications');
+            }
+            $pdo->prepare(
+                'UPDATE notifications SET is_read = 1 WHERE notification_id = ? AND user_id = ?'
+            )->execute([$notificationId, $user['user_id']]);
+            redirect('notifications');
 
         case 'review_claim':
             $admin = require_admin();
@@ -303,6 +467,18 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                      WHERE report_id = ?"
                 )->execute([$claim['found_report_id'], $claim['found_report_id']]);
             }
+            notify_user(
+                $pdo,
+                (int) $claim['user_id'],
+                $decision === 'APPROVED' ? 'Your ownership claim was approved' : 'Your ownership claim was declined',
+                $decision === 'APPROVED'
+                    ? 'Your claim was approved. The SUBIZA administrator will coordinate the item handover.'
+                    : 'Your claim was declined after review. Contact the SUBIZA administrator if you need help.',
+                '?page=dashboard',
+                null,
+                (int) $claim['found_report_id'],
+                $claimId
+            );
             $pdo->commit();
             flash('success', 'Claim ' . strtolower($decision) . '.');
             redirect('admin');
@@ -314,7 +490,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             $pdo->beginTransaction();
             $claim = fetch_one(
                 $pdo,
-                'SELECT c.*, r.report_id, r.status AS report_status FROM claims c
+                'SELECT c.*, r.report_id, r.item_name, r.status AS report_status FROM claims c
                  JOIN item_reports r ON r.report_id = c.found_report_id
                  WHERE c.claim_id = ? FOR UPDATE',
                 [$claimId]
@@ -331,6 +507,33 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             $statement->execute([$claimId, $admin['user_id'], $remarks ?: null]);
             $pdo->prepare("UPDATE item_reports SET status = 'RECOVERED' WHERE report_id = ?")
                 ->execute([$claim['report_id']]);
+            notify_user(
+                $pdo,
+                (int) $claim['user_id'],
+                'Your item has been returned',
+                'The SUBIZA administrator recorded the handover for "' . $claim['item_name'] . '".',
+                '?page=dashboard',
+                null,
+                (int) $claim['report_id'],
+                $claimId
+            );
+            $reportOwner = (int) fetch_one(
+                $pdo,
+                'SELECT user_id FROM item_reports WHERE report_id = ?',
+                [$claim['report_id']]
+            )['user_id'];
+            if ($reportOwner !== (int) $claim['user_id']) {
+                notify_user(
+                    $pdo,
+                    $reportOwner,
+                    'A claimed item was returned',
+                    '"' . $claim['item_name'] . '" has been handed over to its verified claimant.',
+                    '?page=dashboard',
+                    null,
+                    (int) $claim['report_id'],
+                    $claimId
+                );
+            }
             $pdo->commit();
             flash('success', 'The handover has been recorded and the item marked recovered.');
             redirect('admin');
@@ -374,9 +577,37 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 flash('error', 'Choose a valid match decision.');
                 redirect('admin');
             }
+            $match = fetch_one(
+                $pdo,
+                'SELECT m.*, lost.user_id AS lost_user_id, found.user_id AS found_user_id,
+                        lost.item_name AS lost_name, found.item_name AS found_name
+                 FROM matches m
+                 JOIN item_reports lost ON lost.report_id = m.lost_report_id
+                 JOIN item_reports found ON found.report_id = m.found_report_id
+                 WHERE m.match_id = ? AND m.match_status = \'PENDING\'',
+                [$matchId]
+            );
+            if (!$match) {
+                flash('error', 'That possible match has already been reviewed.');
+                redirect('admin');
+            }
             $pdo->prepare(
                 "UPDATE matches SET match_status = ? WHERE match_id = ? AND match_status = 'PENDING'"
             )->execute([$decision, $matchId]);
+            foreach (array_unique([(int) $match['lost_user_id'], (int) $match['found_user_id']]) as $recipientId) {
+                notify_user(
+                    $pdo,
+                    $recipientId,
+                    $decision === 'CONFIRMED' ? 'A possible match was confirmed' : 'A possible match was dismissed',
+                    $decision === 'CONFIRMED'
+                        ? 'An administrator confirmed that "' . $match['lost_name'] . '" and "' . $match['found_name'] . '" may be connected. Ownership still needs verification.'
+                        : 'An administrator dismissed the suggested match between "' . $match['lost_name'] . '" and "' . $match['found_name'] . '".',
+                    '?page=matches',
+                    $matchId,
+                    $recipientId === (int) $match['lost_user_id']
+                        ? (int) $match['lost_report_id'] : (int) $match['found_report_id']
+                );
+            }
             flash('success', 'The possible match has been ' . strtolower($decision) . '.');
             redirect('admin');
 
@@ -403,7 +634,7 @@ if (isset($_GET['page']) && in_array($page, ['logout'], true)) {
     redirect('home');
 }
 
-if (in_array($page, ['dashboard', 'report', 'matches', 'admin'], true) && !$current) {
+if (in_array($page, ['dashboard', 'report', 'edit_report', 'matches', 'notifications', 'admin'], true) && !$current) {
     flash('error', 'Please sign in to continue.');
     redirect('login');
 }
@@ -419,6 +650,21 @@ if ($page === 'setup' && (int) $pdo->query("SELECT COUNT(*) FROM users WHERE rol
 $flash = take_flash();
 $categories = fetch_all($pdo, 'SELECT * FROM categories ORDER BY category_name');
 $locations = fetch_all($pdo, 'SELECT * FROM locations ORDER BY location_name');
+$headerNotifications = [];
+$unreadNotifications = 0;
+if ($current) {
+    $headerNotifications = fetch_all(
+        $pdo,
+        'SELECT notification_id, title, message, link, is_read, created_at
+         FROM notifications WHERE user_id = ? ORDER BY created_at DESC LIMIT 5',
+        [$current['user_id']]
+    );
+    $unreadNotifications = (int) fetch_one(
+        $pdo,
+        'SELECT COUNT(*) AS total FROM notifications WHERE user_id = ? AND is_read = 0',
+        [$current['user_id']]
+    )['total'];
+}
 
 $reportCard = static function (array $report, bool $showClaim = false): void { ?>
     <article class="item-card">
@@ -442,11 +688,17 @@ $reportCard = static function (array $report, bool $showClaim = false): void { ?
                     <a class="text-link" href="?page=report&amp;id=<?= (int) $report['report_id'] ?>">Is this yours? &rarr;</a>
                 <?php endif; ?>
             </div>
+            <?php $viewer = current_user(); ?>
+            <?php if ($viewer && ($viewer['role'] === 'ADMIN' || (int) $viewer['user_id'] === (int) $report['user_id'])): ?>
+                <div class="item-management"><a class="button button-small button-outline" href="?page=edit_report&amp;id=<?= (int) $report['report_id'] ?>">Edit</a>
+                    <form method="post"><?= csrf_field() ?><input type="hidden" name="action" value="delete_report"><input type="hidden" name="report_id" value="<?= (int) $report['report_id'] ?>"><button class="button button-small button-outline button-danger" type="submit" data-confirm="Permanently delete this report? Related claims will be closed.">Delete</button></form>
+                </div>
+            <?php endif; ?>
         </div>
     </article>
 <?php };
 
-function render_header(string $title, ?array $flash): void
+function render_header(string $title, ?array $flash, array $notifications, int $unreadCount): void
 {
     $user = current_user(); ?>
 <!doctype html>
@@ -470,6 +722,25 @@ function render_header(string $title, ?array $flash): void
                 <a href="?page=dashboard">My activity</a>
                 <?php if ($user['role'] === 'ADMIN'): ?><a href="?page=admin">Admin</a><?php endif; ?>
                 <a class="button button-small button-outline" href="?page=report">+ Report an item</a>
+                <details class="notification-menu">
+                    <summary class="notification-trigger" aria-label="Notifications, <?= $unreadCount ?> unread">
+                        <svg class="notification-bell" viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M18 8a6 6 0 0 0-12 0c0 7-3 7-3 9h18c0-2-3-2-3-9M10 21h4" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>
+                        <?php if ($unreadCount > 0): ?><span class="notification-badge"><?= $unreadCount > 99 ? '99+' : $unreadCount ?></span><?php endif; ?>
+                    </summary>
+                    <div class="notification-popover">
+                        <div class="notification-popover-heading"><div><b>Notifications</b><small><?= $unreadCount ?> unread</small></div><a href="?page=notifications">View all</a></div>
+                        <?php if ($notifications): ?>
+                            <?php foreach ($notifications as $notification): ?>
+                                <form method="post" class="notification-entry <?= $notification['is_read'] ? 'is-read' : 'is-unread' ?>">
+                                    <?= csrf_field() ?><input type="hidden" name="action" value="open_notification"><input type="hidden" name="notification_id" value="<?= (int) $notification['notification_id'] ?>">
+                                    <button type="submit"><span class="notification-entry-dot"></span><span><b><?= e($notification['title']) ?></b><small><?= e($notification['message']) ?></small><time><?= e(format_date($notification['created_at'], 'M j · g:i a')) ?></time></span></button>
+                                </form>
+                            <?php endforeach; ?>
+                        <?php else: ?>
+                            <div class="notification-empty"><span>♡</span><b>You’re all caught up.</b><small>Updates about your reports will show up here.</small></div>
+                        <?php endif; ?>
+                    </div>
+                </details>
                 <form method="post" class="nav-logout"><?= csrf_field() ?><input type="hidden" name="action" value="logout"><button type="submit">Sign out</button></form>
             <?php else: ?>
                 <a href="?page=login">Sign in</a><a class="button button-small" href="?page=register">Join SUBIZA</a>
@@ -501,12 +772,14 @@ $titles = [
     'register' => 'Create your account',
     'dashboard' => 'My activity',
     'report' => 'Item report',
+    'edit_report' => 'Edit report',
     'matches' => 'Possible matches',
+    'notifications' => 'Notifications',
     'admin' => 'Administration',
     'setup' => 'Set up SUBIZA',
     'forbidden' => 'Access denied',
 ];
-render_header($titles[$page] ?? 'SUBIZA', $flash);
+render_header($titles[$page] ?? 'SUBIZA', $flash, $headerNotifications, $unreadNotifications);
 
 switch ($page):
 case 'home':
@@ -621,7 +894,7 @@ case 'report':
         <section class="detail-wrap"><a class="back-link" href="?page=browse">&larr; Back to reports</a><div class="detail-grid"><div class="detail-photo"><?php if ($report['image']): ?><img src="<?= e(photo_url($report['image'])) ?>" alt="<?= e($report['item_name']) ?>"><?php else: ?><span><?= $report['report_type'] === 'LOST' ? '⌕' : '✳' ?></span><?php endif; ?></div><div class="detail-copy"><span class="type-chip type-<?= strtolower($report['report_type']) ?>"><?= e($report['report_type']) ?> ITEM</span><h1><?= e($report['item_name']) ?></h1><p class="detail-description"><?= nl2br(e($report['description'])) ?></p><div class="detail-facts"><div><span>Category</span><b><?= e($report['category_name']) ?></b></div><div><span>Last seen</span><b><?= e($report['location_name']) ?><?= $report['district'] ? ', ' . e($report['district']) : '' ?></b></div><div><span>Date <?= strtolower($report['report_type']) ?></span><b><?= e(format_date($report['item_date'])) ?></b></div><div><span>Report status</span><b><span class="<?= e(status_class($report['status'])) ?>"><?= e($report['status']) ?></span></b></div></div><p class="privacy-inline">♡ &nbsp; Reporter contact details stay private. SUBIZA helps make the introduction safely.</p>
             <?php if ($report['report_type'] === 'FOUND' && !$isOwner && $current && in_array($report['status'], ['ACTIVE', 'MATCHED'], true)): ?><form method="post" class="claim-form"><?= csrf_field() ?><input type="hidden" name="action" value="create_claim"><input type="hidden" name="found_report_id" value="<?= (int) $report['report_id'] ?>"><label>Think this might be yours? Share a private detail only the owner would know.<textarea name="proof_description" required minlength="20" maxlength="3000" rows="4" placeholder="Describe a distinctive mark, contents, or another detail that is not shown in this public report..."></textarea></label><button class="button" type="submit">Submit an ownership claim <span>&rarr;</span></button></form>
             <?php elseif ($report['report_type'] === 'FOUND' && !$current): ?><a class="button" href="?page=login">Sign in to claim this item</a><?php endif; ?>
-            <?php if ($isOwner && in_array($report['status'], ['ACTIVE', 'MATCHED'], true)): ?><form method="post" class="inline-action"><?= csrf_field() ?><input type="hidden" name="action" value="close_report"><input type="hidden" name="report_id" value="<?= (int) $report['report_id'] ?>"><button class="button button-outline" type="submit" data-confirm="Close this report?">Close my report</button></form><?php endif; ?>
+            <?php if ($isOwner || ($current && $current['role'] === 'ADMIN')): ?><div class="detail-management"><a class="button button-outline" href="?page=edit_report&amp;id=<?= (int) $report['report_id'] ?>">Edit report</a><form method="post"><?= csrf_field() ?><input type="hidden" name="action" value="delete_report"><input type="hidden" name="report_id" value="<?= (int) $report['report_id'] ?>"><button class="button button-outline button-danger" type="submit" data-confirm="Permanently delete this report? Related claims will be closed.">Delete report</button></form></div><?php endif; ?>
         </div></div>
         <?php if ($reportMatches && ($isOwner || ($current && $current['role'] === 'ADMIN'))): ?><section class="match-panel"><span class="eyebrow">POSSIBLE CONNECTIONS</span><h2>We found something worth a look</h2><?php foreach ($reportMatches as $match): ?><div class="match-row"><span class="match-score"><?= (int) $match['score'] ?>%<small>match</small></span><span><b><?= e($report['report_type'] === 'LOST' ? $match['found_name'] : $match['lost_name']) ?></b><small>Potential match · review carefully</small></span><span class="<?= e(status_class($match['match_status'])) ?>"><?= e($match['match_status']) ?></span></div><?php endforeach; ?><p>Matches are suggestions only. Ownership must always be verified by an administrator before an item is returned.</p></section><?php endif; ?>
         </section>
@@ -638,6 +911,45 @@ case 'report':
     }
     break;
 
+case 'edit_report':
+    $user = require_login();
+    $reportId = filter_var($_GET['id'] ?? null, FILTER_VALIDATE_INT);
+    $report = $reportId ? fetch_one($pdo, 'SELECT * FROM item_reports WHERE report_id = ?', [$reportId]) : null;
+    if (!$report || ($user['role'] !== 'ADMIN' && (int) $report['user_id'] !== (int) $user['user_id'])) {
+        http_response_code(403); ?>
+        <section class="empty-state page-empty"><span>🔒</span><h1>You can only edit your own reports.</h1><a class="button" href="?page=dashboard">Back to my activity</a></section>
+        <?php
+        break;
+    }
+    ?>
+    <section class="form-page"><div class="form-intro"><span class="eyebrow"><?= $user['role'] === 'ADMIN' ? 'ADMINISTRATOR EDIT' : 'YOUR ITEM REPORT' ?></span><h1>Keep the details <span>up to date.</span></h1><p>Changes are visible to the community. We’ll refresh possible matches whenever you save.</p><div class="form-tip"><b>Report type: <?= e($report['report_type']) ?></b><p>The report type stays the same when editing, so lost and found records remain consistent.</p></div></div>
+        <form method="post" enctype="multipart/form-data" class="form-card report-form"><?= csrf_field() ?><input type="hidden" name="action" value="update_report"><input type="hidden" name="report_id" value="<?= (int) $report['report_id'] ?>"><span class="eyebrow">EDIT REPORT #<?= (int) $report['report_id'] ?></span><h2><?= e($report['item_name']) ?></h2>
+            <label>Item name<input name="item_name" required maxlength="150" value="<?= e($report['item_name']) ?>"></label>
+            <div class="form-row"><label>Category<select name="category_id" required><?php foreach ($categories as $category): ?><option value="<?= (int) $category['category_id'] ?>" <?= (int) $category['category_id'] === (int) $report['category_id'] ? 'selected' : '' ?>><?= e($category['category_name']) ?></option><?php endforeach; ?></select></label><label>Location<select name="location_id" required><?php foreach ($locations as $location): ?><option value="<?= (int) $location['location_id'] ?>" <?= (int) $location['location_id'] === (int) $report['location_id'] ? 'selected' : '' ?>><?= e($location['location_name']) ?><?= $location['district'] ? ' · ' . e($location['district']) : '' ?></option><?php endforeach; ?></select></label></div>
+            <label>Date <?= strtolower($report['report_type']) ?><input name="item_date" type="date" required max="<?= date('Y-m-d') ?>" value="<?= e($report['item_date']) ?>"></label>
+            <label>Description<textarea name="description" rows="5" required minlength="10" maxlength="4000"><?= e($report['description']) ?></textarea></label>
+            <?php if ($report['image']): ?><div class="current-image"><img src="<?= e(photo_url($report['image'])) ?>" alt="Current report photo"><label><input type="checkbox" name="remove_image" value="1"> Remove current photo</label></div><?php endif; ?>
+            <label class="upload-control">Replace photo <span class="label-note">optional · JPEG, PNG or WebP · up to 5 MB</span><input type="file" name="image" accept="image/jpeg,image/png,image/webp"><span class="file-name">Choose a new image</span></label>
+            <div class="form-row edit-actions"><button class="button" type="submit">Save changes <span>&rarr;</span></button><a class="button button-outline" href="?page=report&amp;id=<?= (int) $report['report_id'] ?>">Cancel</a></div>
+        </form></section>
+    <?php
+    break;
+
+case 'notifications':
+    $user = require_login();
+    $userNotifications = fetch_all(
+        $pdo,
+        'SELECT notification_id, title, message, link, is_read, created_at
+         FROM notifications WHERE user_id = ? ORDER BY created_at DESC LIMIT 100',
+        [$user['user_id']]
+    );
+    ?>
+    <section class="dashboard-wrap"><div class="dashboard-heading"><div><span class="eyebrow">UPDATES THAT MATTER TO YOU</span><h1>Your <span>notifications.</span></h1><p>Only updates about your own reports, claims, and possible matches appear here.</p></div><?php if ($unreadNotifications > 0): ?><form method="post"><?= csrf_field() ?><input type="hidden" name="action" value="mark_notifications_read"><button class="button button-outline" type="submit">Mark all as read</button></form><?php endif; ?></div>
+        <section class="notification-list"><?php if ($userNotifications): ?><?php foreach ($userNotifications as $notification): ?><article class="notification-card <?= $notification['is_read'] ? 'is-read' : 'is-unread' ?>"><span class="notification-entry-dot"></span><div class="notification-card-copy"><div><b><?= e($notification['title']) ?></b><?php if (!$notification['is_read']): ?><span class="unread-label">NEW</span><?php endif; ?></div><p><?= e($notification['message']) ?></p><time><?= e(format_date($notification['created_at'], 'M j, Y · g:i a')) ?></time></div><div class="notification-card-actions"><form method="post"><?= csrf_field() ?><input type="hidden" name="action" value="open_notification"><input type="hidden" name="notification_id" value="<?= (int) $notification['notification_id'] ?>"><button class="text-link" type="submit">Open update &rarr;</button></form><?php if (!$notification['is_read']): ?><form method="post"><?= csrf_field() ?><input type="hidden" name="action" value="mark_notification_read"><input type="hidden" name="notification_id" value="<?= (int) $notification['notification_id'] ?>"><button class="subtle-action" type="submit">Mark as read</button></form><?php endif; ?></div></article><?php endforeach; ?><?php else: ?><div class="empty-state"><span>♡</span><h2>You’re all caught up.</h2><p>Updates about your reports, claims, and possible matches will show up here.</p><a class="button" href="?page=dashboard">Back to my activity</a></div><?php endif; ?></section>
+    </section>
+    <?php
+    break;
+
 case 'dashboard':
     $user = require_login();
     $reports = fetch_all($pdo, 'SELECT r.*, c.category_name, l.location_name, l.district FROM item_reports r
@@ -651,7 +963,7 @@ case 'dashboard':
         WHERE r.user_id = ? AND m.match_status <> \'REJECTED\'', [$user['user_id']])['total'];
     ?>
     <section class="dashboard-wrap"><div class="dashboard-heading"><div><span class="eyebrow">YOUR SUBIZA SPACE</span><h1>Good to see you, <span><?= e(explode(' ', $user['full_name'])[0]) ?>.</span></h1><p>Here’s what’s happening with your items.</p></div><a class="button" href="?page=report">+ New report</a></div><div class="summary-grid"><div class="summary-card"><span>YOUR REPORTS</span><b><?= count($reports) ?></b><small>items you shared with the community</small></div><div class="summary-card summary-card-green"><span>POSSIBLE MATCHES</span><b><?= $matchCount ?></b><small>connections to review</small><a href="?page=matches">See matches &rarr;</a></div><div class="summary-card summary-card-peach"><span>OWNERSHIP CLAIMS</span><b><?= count($claims) ?></b><small>claims you have submitted</small></div></div>
-        <div class="dashboard-columns"><section class="dashboard-panel"><div class="section-title-row"><div><span class="eyebrow">YOUR ACTIVITY</span><h2>My reports</h2></div></div><?php if ($reports): ?><div class="activity-list"><?php foreach ($reports as $report): ?><div class="activity-item"><span class="activity-icon <?= strtolower($report['report_type']) ?>"><?= $report['report_type'] === 'LOST' ? '⌕' : '✳' ?></span><div><a href="?page=report&amp;id=<?= (int) $report['report_id'] ?>"><b><?= e($report['item_name']) ?></b></a><small><?= e($report['report_type']) ?> · <?= e(format_date($report['item_date'])) ?> · <?= e($report['location_name']) ?></small></div><span class="<?= e(status_class($report['status'])) ?>"><?= e($report['status']) ?></span></div><?php endforeach; ?></div><?php else: ?><div class="empty-mini"><span>⌕</span><b>Your first report is one small step away.</b><a href="?page=report">Create a report &rarr;</a></div><?php endif; ?></section>
+        <div class="dashboard-columns"><section class="dashboard-panel"><div class="section-title-row"><div><span class="eyebrow">YOUR ACTIVITY</span><h2>My reports</h2></div></div><?php if ($reports): ?><div class="activity-list"><?php foreach ($reports as $report): ?><div class="activity-item"><span class="activity-icon <?= strtolower($report['report_type']) ?>"><?= $report['report_type'] === 'LOST' ? '⌕' : '✳' ?></span><div><a href="?page=report&amp;id=<?= (int) $report['report_id'] ?>"><b><?= e($report['item_name']) ?></b></a><small><?= e($report['report_type']) ?> · <?= e(format_date($report['item_date'])) ?> · <?= e($report['location_name']) ?></small></div><span class="<?= e(status_class($report['status'])) ?>"><?= e($report['status']) ?></span><div class="activity-management"><a class="text-link" href="?page=edit_report&amp;id=<?= (int) $report['report_id'] ?>">Edit</a><form method="post"><?= csrf_field() ?><input type="hidden" name="action" value="delete_report"><input type="hidden" name="report_id" value="<?= (int) $report['report_id'] ?>"><button class="subtle-action" type="submit" data-confirm="Permanently delete this report? Related claims will be closed.">Delete</button></form></div></div><?php endforeach; ?></div><?php else: ?><div class="empty-mini"><span>⌕</span><b>Your first report is one small step away.</b><a href="?page=report">Create a report &rarr;</a></div><?php endif; ?></section>
         <section class="dashboard-panel"><div class="section-title-row"><div><span class="eyebrow">PRIVATE FOLLOW-UP</span><h2>My claims</h2></div></div><?php if ($claims): ?><div class="activity-list"><?php foreach ($claims as $claim): ?><div class="activity-item"><span class="activity-icon claim-icon">♡</span><div><b><?= e($claim['item_name']) ?></b><small>Submitted <?= e(format_date($claim['claim_date'])) ?><?= $claim['handover_date'] ? ' · Returned ' . e(format_date($claim['handover_date'])) : '' ?></small></div><span class="<?= e(status_class($claim['claim_status'])) ?>"><?= e($claim['claim_status']) ?></span></div><?php endforeach; ?></div><?php else: ?><div class="empty-mini"><span>♡</span><b>Claims you submit will be tracked here.</b><a href="?page=browse">Browse found items &rarr;</a></div><?php endif; ?></section></div></section>
     <?php
     break;
